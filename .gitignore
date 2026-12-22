@@ -24,3 +24,8 @@ static/uploads/*
 
 # Mantém a pasta uploads no projeto
 !static/uploads/.gitkeep
+
+# Testes
+.pytest_cache/
+.coverage
+htmlcov/

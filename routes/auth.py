@@ -11,8 +11,10 @@ from flask import (
 )
 
 from extensions import mysql, bcrypt
-from utils import validar_senha, validar_email, gerar_token_verificacao, hash_token_verificacao
+from utils import validar_senha, validar_email, gerar_token_verificacao, hash_token_verificacao, normalizar_identificador_url, validar_identificador_url
 from services.email_service import enviar_email_verificacao
+
+from MySQLdb import IntegrityError
 
 import logging
 logger = logging.getLogger(__name__)
@@ -25,7 +27,7 @@ def login():
 
     if request.method == 'POST':
         email = request.form.get('email', '').strip().lower()
-        senha = request.form.get('senha', '').strip()
+        senha = request.form.get('senha', '')
 
         logger.info("Tentativa de login para %s", email)
 
@@ -65,23 +67,41 @@ def login():
 @auth_bp.route('/cadastrar', methods=['POST'])
 def cadastrar():
     
-    nome = request.form.get('nome', '').strip()
-    email = request.form.get('email', '').strip().lower()
-    senha = request.form.get('senha', '')
+    nome = request.form.get("nome", "").strip()
+    email = request.form.get("email", "").strip().lower()
+
+    senha = request.form.get("senha", "")
     senha2 = request.form.get("senha2", "")
-    identificador = request.form.get('identificador_url', '').strip().lower().replace(" ", "-")
+
+    identificador = normalizar_identificador_url(
+        request.form.get("identificador_url", "")
+    )
     
     logger.info("Tentativa de cadastro para %s", email)
 
-    if not nome or not email or not senha or not identificador:
+    if not nome or not email or not senha or not senha2 or not identificador:
         flash("Preencha todos os campos obrigatórios.", "warning")
         return redirect(url_for("auth.login"))
     
+    if len(nome) > 255:
+        flash("O nome da empresa deve ter no máximo 255 caracteres.", "danger")
+        return redirect(url_for("auth.login"))
+    
+    if len(email) > 255:
+        flash("O e-mail deve ter no máximo 255 caracteres.", "danger")
+        return redirect(url_for("auth.login"))
+
     email_valido, erro_email = validar_email(email)
 
     if not email_valido:
         flash(erro_email, "warning")
         logger.info("Erro: %s", erro_email)
+        return redirect(url_for("auth.login"))
+    
+    identificador_valido, mensagem_identificador = validar_identificador_url(identificador)
+    
+    if not identificador_valido:
+        flash(mensagem_identificador, "danger")
         return redirect(url_for("auth.login"))
     
     senha_valida, erro_senha = validar_senha(senha)
@@ -96,33 +116,47 @@ def cadastrar():
         logger.info("Erro: As senhas não coincidem.")
         return redirect(url_for("auth.login"))
 
+    
+    senha_hash = bcrypt.generate_password_hash(senha).decode('utf-8')
+    token, token_hash = gerar_token_verificacao()
+
     cur = mysql.connection.cursor()
-    
+
     try:
-    
-        cur.execute("SELECT id FROM usuarios WHERE email = %s", (email,))
-        
+        # Inicia a transação do cadastro.
+        mysql.connection.begin()
+
+        # Verifica se o e-mail já existe.
+        cur.execute(
+            "SELECT id FROM usuarios WHERE email = %s",
+            (email,)
+        )
+
         if cur.fetchone():
+            mysql.connection.rollback()
             flash("E-mail já cadastrado.", "warning")
             return redirect(url_for("auth.login"))
-        
+
+        # Verifica se o identificador já existe.
         cur.execute(
             "SELECT id FROM empresas WHERE identificador_url = %s",
             (identificador,)
-            )
+        )
 
         if cur.fetchone():
+            mysql.connection.rollback()
             flash("Identificador de URL já em uso.", "warning")
             return redirect(url_for("auth.login"))
-    
-        senha_hash = bcrypt.generate_password_hash(senha).decode('utf-8')
-        
-        cur.execute("INSERT INTO usuarios (email, senha_hash) VALUES (%s, %s)", (email, senha_hash))
+
+        # Insere o usuário.
+        cur.execute(
+            "INSERT INTO usuarios (email, senha_hash) VALUES (%s, %s)",
+            (email, senha_hash)
+        )
 
         usuario_id = cur.lastrowid
-        
-        token, token_hash = gerar_token_verificacao()
-        
+
+        # Insere o token de verificação.
         cur.execute(
             """
             INSERT INTO tokens_verificacao_email
@@ -133,23 +167,65 @@ def cadastrar():
             (usuario_id, token_hash)
         )
 
-        cur.execute("INSERT INTO empresas (usuario_id, nome, identificador_url) VALUES (%s, %s, %s)", (usuario_id, nome, identificador))
+        # Insere a empresa.
+        cur.execute(
+            """
+            INSERT INTO empresas
+                (usuario_id, nome, identificador_url)
+            VALUES
+                (%s, %s, %s)
+            """,
+            (usuario_id, nome, identificador)
+        )
+
+        # Confirma as três operações juntas.
         mysql.connection.commit()
-        
-        enviar_email_verificacao(email, token)
-        
-        logger.info("Usuário %s cadastrou a empresa %s", email, identificador)
-        
+
+        logger.info(
+            "Usuário %s cadastrou a empresa %s",
+            email,
+            identificador
+        )
+
+    except IntegrityError as erro:
+        mysql.connection.rollback()
+
+        if erro.args and erro.args[0] == 1062:
+            logger.warning(
+                "Tentativa de cadastro com e-mail ou identificador duplicado."
+            )
+            flash(
+                "E-mail ou identificador de URL já cadastrado.",
+                "warning"
+            )
+        else:
+            logger.exception(
+                "Erro de integridade ao cadastrar empresa %s",
+                identificador
+            )
+            flash(
+                "Não foi possível concluir o cadastro. Tente novamente.",
+                "danger"
+            )
+
+        return redirect(url_for("auth.login"))
+
     except Exception:
         mysql.connection.rollback()
-        logger.exception("Erro ao cadastrar empresa %s", identificador)
+        logger.exception(
+            "Erro ao cadastrar empresa %s",
+            identificador
+        )
         raise
-        
+
     finally:
         cur.close()
-        
+
+    # O envio acontece depois da confirmação do cadastro.
+    enviar_email_verificacao(email, token)
     flash("Cadastro realizado com sucesso!", "success")
     return redirect(url_for('auth.login'))
+
 
 @auth_bp.route("/verificar-email", methods=["GET", "POST"])
 def verificar_email():

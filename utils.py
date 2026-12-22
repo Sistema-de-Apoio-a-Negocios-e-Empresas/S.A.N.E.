@@ -3,6 +3,8 @@ import unicodedata
 import hashlib
 import requests
 import secrets
+import re
+
 from datetime import datetime
 from email_validator import validate_email, EmailNotValidError
 
@@ -78,6 +80,9 @@ def safe_parse_date(v, format="%Y-%m-%d"):
 def validar_senha(senha):
     if not 8 <= len(senha) <= 64:
         return False, "A senha deve ter entre 8 e 64 caracteres."
+    
+    if len(senha.encode("utf-8")) > 72:
+        return False, "A senha não pode ultrapassar 72 bytes."
     
     if any(c.isspace() for c in senha):
         return False, "A senha não pode conter espaços."
@@ -155,3 +160,41 @@ def gerar_token_verificacao():
     token_hash = hash_token_verificacao(token)
 
     return token, token_hash
+
+
+def normalizar_identificador_url(identificador):
+    if not identificador:
+        return ""
+
+    identificador = unicodedata.normalize(
+        "NFKD",
+        identificador.strip().lower()
+    )
+
+    identificador = "".join(
+        caractere
+        for caractere in identificador
+        if not unicodedata.combining(caractere)
+    )
+
+    identificador = re.sub(r"\s+", "-", identificador)
+
+    return identificador
+
+
+def validar_identificador_url(identificador):
+    if not identificador:
+        return False, "O identificador da empresa é obrigatório."
+
+    if len(identificador) > 100:
+        return False, "O identificador deve ter no máximo 100 caracteres."
+
+    padrao = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
+
+    if not re.fullmatch(padrao, identificador):
+        return False, (
+            "Utilize apenas letras sem acento, números e hífens. "
+            "O identificador não pode começar ou terminar com hífen."
+        )
+
+    return True, None
